@@ -24,6 +24,7 @@ RESTORE_DUMP="${RESTORE_DUMP:-}"
 BACKUP_COPY_DIR="${BACKUP_COPY_DIR:-}"
 VCHORD_VERSION="${VCHORD_VERSION:-0.5.3}"
 IMMICH_PORT="${IMMICH_PORT:-2283}"
+PHONE_ACCESS="${PHONE_ACCESS:-false}"
 TZ_NAME="${TZ_NAME:-$(cat /etc/timezone 2>/dev/null || timedatectl show -p Timezone --value 2>/dev/null || echo Etc/UTC)}"
 
 [ "$(id -u)" -ne 0 ] || die "Run as your normal user, not root (sudo is used where needed)."
@@ -244,6 +245,14 @@ log "Waiting for Immich to start (first start imports geodata, ~1-2 min)"
 for _ in $(seq 1 90); do
   if curl -sf -m 2 "http://localhost:$IMMICH_PORT/api/server/ping" >/dev/null; then
     log "Immich $IMMICH_VERSION is running at http://localhost:$IMMICH_PORT"
+    if grep -qi microsoft /proc/version 2>/dev/null; then
+      if [ "$PHONE_ACCESS" = true ]; then
+        log "Enabling phone access (Windows port proxy + firewall rule)"
+        "$REPO_DIR/immich.sh" phone-on || warn "Phone access not enabled. Retry later with: immich phone-on"
+      else
+        echo "To use the Immich phone app on your Wi-Fi, run:  immich phone-on"
+      fi
+    fi
     echo "Manage it with:  immich help   (open a new terminal if 'immich' is not found)"
     exit 0
   fi

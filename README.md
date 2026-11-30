@@ -71,8 +71,20 @@ immich rollback              # go back to the previous build
 
 # WSL only
 immich autostart-on | autostart-off   # start at Windows login (hidden scheduled task)
+immich phone-on | phone-off           # allow / block phones on your Wi-Fi + Tailscale
 immich shutdown                        # wsl --shutdown, frees all RAM
 ```
+
+### Phone app (WSL)
+
+`immich phone-on` (run automatically by `install.sh` when `PHONE_ACCESS=true`) shows a Windows
+UAC prompt and then prints the server URLs to enter in the Immich mobile app:
+
+- `http://<PC LAN IP>:2283` for a phone on the same Wi-Fi
+- `http://<PC Tailscale IP>:2283` from anywhere, if Tailscale is on both devices
+
+The LAN IP comes from your router and can change, so give the PC a DHCP reservation or use Tailscale.
+`immich status` shows whether phone access is on and lists the current URLs.
 
 On WSL, Windows stops the distro shortly after the last terminal closes, so the services stop
 with it. Use `immich autostart-on` to keep Immich running in the background.
@@ -90,9 +102,12 @@ with it. Use `immich autostart-on` to keep Immich running in the background.
   The server won't start without them.
 - **File ownership**: media written by Docker is root-owned, and WSL's drvfs (`/mnt/x`) can't
   `chown`. If the media folder isn't writable by your user, `immich-server` runs as root.
-- **Network**: Immich listens on all interfaces. On WSL (NAT mode), only the Windows host can reach
-  it. For phones on your LAN, use `networkingMode=mirrored` in `%UserProfile%\.wslconfig` and
-  allow port 2283 in Windows Firewall.
+- **Network**: Immich listens on all interfaces, but on WSL (NAT mode) only Windows `localhost`
+  (`[::1]`) can reach it, and Windows Firewall blocks inbound connections on "Public" networks.
+  `immich phone-on` adds a `netsh portproxy` from `0.0.0.0:2283` to `[::1]:2283`, which keeps working
+  after WSL's internal IP changes. It also adds an inbound firewall rule that only accepts the local
+  subnet and Tailscale (`100.64.0.0/10`). In `networkingMode=mirrored` it adds a Hyper-V firewall
+  rule instead of the port proxy.
 - **Not included**: hardware-accelerated ML/transcoding, and restic (the optional built-in remote backup feature).
 
 ## Files

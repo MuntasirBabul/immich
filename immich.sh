@@ -19,6 +19,67 @@ WSLEXE=/mnt/c/Windows/System32/wsl.exe
 
 need_wsl() { $IS_WSL || { echo "This command only applies to WSL."; exit 1; }; }
 
+# Phone / LAN access on WSL. In NAT mode WSL ports only exist on Windows localhost ([::1]), so we
+# add a Windows port proxy LAN -> [::1] (survives WSL IP changes) plus a firewall rule limited to
+# the local subnet and Tailscale. In mirrored mode only a Hyper-V firewall rule is needed.
+PS=/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe
+FW_RULE="Immich $IMMICH_PORT"
+WSL_VM_ID='{40E0AC32-46A5-438A-A0B2-2B479E8F2E90}'
+
+win_ps() { "$PS" -NoProfile -Command "$1" 2>/dev/null | tr -d '\r'; }
+
+# Run a PowerShell snippet as Windows Administrator (shows a UAC prompt)
+win_admin() {
+  local enc
+  enc=$(printf '%s' "$1" | iconv -t UTF-16LE | base64 -w0)
+  "$PS" -NoProfile -Command "Start-Process powershell -Verb RunAs -Wait -WindowStyle Hidden -ArgumentList '-NoProfile','-EncodedCommand','$enc'"
+}
+
+net_mode() { wslinfo --networking-mode 2>/dev/null || echo nat; }
+
+phone_enabled() {
+  win_ps "if (Get-NetFirewallRule -DisplayName '$FW_RULE' -ErrorAction SilentlyContinue) {'y'};
+    if (Get-NetFirewallHyperVRule -Name 'Immich-$IMMICH_PORT' -ErrorAction SilentlyContinue) {'y'}" | grep -q y || return 1
+  [ "$(net_mode)" = mirrored ] || win_ps "netsh interface portproxy show v4tov6" | grep -qE "0\.0\.0\.0 +$IMMICH_PORT "
+}
+
+phone_urls() {
+  local lan ts
+  lan=$(win_ps "(Get-NetIPConfiguration | ? { \$_.IPv4DefaultGateway -and \$_.InterfaceAlias -notlike 'vEthernet*' }).IPv4Address.IPAddress" | head -1)
+  ts=$(win_ps "(Get-NetIPAddress -InterfaceAlias Tailscale -AddressFamily IPv4 -ErrorAction SilentlyContinue).IPAddress")
+  [ -z "$lan" ] || echo "  same Wi-Fi:     http://$lan:$IMMICH_PORT"
+  [ -z "$ts" ]  || echo "  via Tailscale:  http://$ts:$IMMICH_PORT"
+}
+
+phone_on() {
+  need_wsl
+  local fw="Remove-NetFirewallRule -DisplayName '$FW_RULE' -ErrorAction SilentlyContinue;
+    New-NetFirewallRule -DisplayName '$FW_RULE' -Direction Inbound -Protocol TCP -LocalPort $IMMICH_PORT -Action Allow -Profile Any -RemoteAddress LocalSubnet,100.64.0.0/10 | Out-Null;"
+  echo "Enabling phone access ($(net_mode) networking) - approve the Windows admin (UAC) prompt..."
+  if [ "$(net_mode)" = mirrored ]; then
+    win_admin "$fw Remove-NetFirewallHyperVRule -Name 'Immich-$IMMICH_PORT' -ErrorAction SilentlyContinue;
+      New-NetFirewallHyperVRule -Name 'Immich-$IMMICH_PORT' -DisplayName '$FW_RULE' -Direction Inbound -VMCreatorId '$WSL_VM_ID' -Protocol TCP -LocalPorts $IMMICH_PORT | Out-Null"
+  else
+    win_admin "$fw netsh interface portproxy delete v4tov6 listenaddress=0.0.0.0 listenport=$IMMICH_PORT | Out-Null;
+      netsh interface portproxy add v4tov6 listenaddress=0.0.0.0 listenport=$IMMICH_PORT connectaddress=::1 connectport=$IMMICH_PORT"
+  fi
+  if phone_enabled; then
+    echo "Phone access on. In the Immich app, use one of these as the server URL:"; phone_urls
+  else
+    echo "Phone access was not enabled (UAC prompt declined?)."; return 1
+  fi
+}
+
+phone_off() {
+  need_wsl
+  echo "Disabling phone access - approve the Windows admin (UAC) prompt..."
+  win_admin "netsh interface portproxy delete v4tov6 listenaddress=0.0.0.0 listenport=$IMMICH_PORT | Out-Null;
+    Remove-NetFirewallRule -DisplayName '$FW_RULE' -ErrorAction SilentlyContinue;
+    Remove-NetFirewallHyperVRule -Name 'Immich-$IMMICH_PORT' -ErrorAction SilentlyContinue"
+  if phone_enabled; then echo "Still enabled (UAC prompt declined?)."; return 1; fi
+  echo "Phone access off."
+}
+
 wait_ready() {
   echo -n "Waiting for Immich"
   for _ in $(seq 1 60); do
@@ -56,6 +117,8 @@ case "${1:-help}" in
     printf '%-16s %s\n' "media" "$MEDIA_DIR"
     if $IS_WSL; then
       printf '%-16s %s\n' "autostart" "$($SCHTASKS /query /tn "$TASK" >/dev/null 2>&1 && echo on || echo off)"
+      if phone_enabled; then printf '%-16s %s\n' "phone access" "on"; phone_urls
+      else printf '%-16s %s\n' "phone access" "off (enable: immich phone-on)"; fi
     fi
     free -h | awk 'NR==2{printf "%-16s %s used of %s\n", "memory", $3, $2}' ;;
   logs)
@@ -70,6 +133,10 @@ case "${1:-help}" in
     need_wsl
     $SCHTASKS /delete /f /tn "$TASK"
     echo "Autostart removed." ;;
+  phone-on)
+    phone_on ;;
+  phone-off)
+    phone_off ;;
   shutdown)
     need_wsl
     echo "Shutting down WSL completely (frees all its RAM)..."
@@ -114,6 +181,8 @@ Immich control - usage: immich <command>
   WSL only:
   autostart-on   Start Immich automatically at Windows login
   autostart-off  Remove automatic start
+  phone-on       Let phones on your Wi-Fi / Tailscale connect (Windows admin prompt)
+  phone-off      Block access from other devices again
   shutdown       Shut down WSL entirely (frees all RAM)
 EOF
     ;;
